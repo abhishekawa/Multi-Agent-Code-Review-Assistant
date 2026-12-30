@@ -228,3 +228,271 @@ def test_ai_client_parses_fenced_json_and_handles_missing_keys():
     bad = AIClient._parse_and_validate("not json at all", "gemini", "gemini-2.5-flash", None)
     assert bad.ok is False
     assert bad.error_type == "invalid_json"
+
+
+def test_load_ai_config_from_env_and_missing_key(monkeypatch, tmp_path: Path):
+    from utils.ai_client import load_ai_config
+
+    monkeypatch.setattr("utils.ai_client._get_streamlit_secrets", lambda: ({}, None))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("AI_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+    cfg = load_ai_config(env_path=empty_env)
+    client = AIClient(config=cfg)
+    status = client.get_status()
+    assert status["available"] is False
+    assert status["operating_mode"] == "Offline Static Analysis"
+    assert status["credential_source"] == "Not Configured"
+
+    # Load from .env file with quotes and models/ prefix
+    env_file = tmp_path / "local.env"
+    env_file.write_text(
+        'AI_PROVIDER="auto"\n'
+        'GEMINI_API_KEY="TEST_ONLY_FAKE_ENV_KEY_123456"\n'
+        'GEMINI_MODEL="models/gemini-2.5-flash"\n',
+        encoding="utf-8",
+    )
+    cfg2 = load_ai_config(env_path=env_file)
+    assert cfg2.provider_preference == "auto"
+    assert cfg2.gemini_api_key == "TEST_ONLY_FAKE_ENV_KEY_123456"
+    assert cfg2.gemini_key_source == "env"
+    assert cfg2.gemini_model == "gemini-2.5-flash"
+
+
+def test_streamlit_secrets_precedence_and_nested_sections(monkeypatch, tmp_path: Path):
+    from utils.ai_client import load_ai_config
+
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("", encoding="utf-8")
+
+    # Placeholder env var must NOT shadow valid Streamlit Secrets
+    monkeypatch.setenv("GEMINI_API_KEY", "your_gemini_api_key_here")
+    monkeypatch.setenv("AI_PROVIDER", "auto")
+    monkeypatch.setattr(
+        "utils.ai_client._get_streamlit_secrets",
+        lambda: (
+            {
+                "AI_PROVIDER": "auto",
+                "GEMINI_API_KEY": "  FAKE_ST_SECRET_KEY_987654  ",
+                "GEMINI_MODEL": "gemini-2.5-flash",
+            },
+            None,
+        ),
+    )
+    cfg = load_ai_config(env_path=empty_env)
+    assert cfg.gemini_api_key == "FAKE_ST_SECRET_KEY_987654"
+    assert cfg.gemini_key_source == "streamlit_secrets"
+    assert cfg.gemini_model == "gemini-2.5-flash"
+    assert AIClient(config=cfg).get_status()["credential_source"] == "Streamlit Secrets"
+
+    # Also handle nested TOML section format [gemini] api_key = "..."
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "utils.ai_client._get_streamlit_secrets",
+        lambda: ({"gemini": {"api_key": "FAKE_NESTED_KEY_555555", "model": "gemini-2.5-pro"}}, None),
+    )
+    cfg_nested = load_ai_config(env_path=empty_env)
+    assert cfg_nested.gemini_api_key == "FAKE_NESTED_KEY_555555"
+    assert cfg_nested.gemini_model == "gemini-2.5-pro"
+    assert cfg_nested.gemini_key_source == "streamlit_secrets"
+
+
+def test_gemini_status_never_active_without_successful_call():
+    from utils.ai_client import AIConfig
+
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_UNIT_TEST_KEY_111111",
+        gemini_model="gemini-2.5-flash",
+        gemini_key_source="streamlit_secrets",
+    )
+    client = AIClient(config=cfg)
+    status = client.get_status()
+    assert status["available"] is True
+    assert status["verified"] is False
+    assert status["operating_mode"] == "Gemini Configured (Unverified)"
+    assert "FAKE_UNIT_TEST_KEY_111111" not in str(status)
+
+
+def test_gemini_sdk_mocked_success_and_model_forwarding(monkeypatch):
+    import sys
+    import types as pytypes
+    from utils.ai_client import AIConfig
+
+    captured = {}
+
+    class FakeHttpOptions:
+        def __init__(self, timeout=None):
+            captured["timeout_ms"] = timeout
+
+    class FakeGenerateContentConfig:
+        def __init__(self, **kwargs):
+            captured["config"] = kwargs
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            return pytypes.SimpleNamespace(
+                text='{"improved_code": "def add(a, b):\\n    \\"\\"\\"Add two numbers.\\"\\"\\"\\n    return a + b\\n", '
+                '"changes_explained": ["Added docstring."], '
+                '"security_notes": ["No security risks detected."], '
+                '"preserved_behavior_note": "Addition behavior preserved."}'
+            )
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            captured["api_key_present"] = bool(api_key)
+            self.models = FakeModels()
+
+    fake_google = pytypes.ModuleType("google")
+    fake_genai = pytypes.ModuleType("google.genai")
+    fake_types = pytypes.ModuleType("google.genai.types")
+    fake_genai.Client = FakeClient
+    fake_types.HttpOptions = FakeHttpOptions
+    fake_types.GenerateContentConfig = FakeGenerateContentConfig
+    fake_genai.types = fake_types
+    fake_google.genai = fake_genai
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_MOCK_GEMINI_KEY_ABC123",
+        gemini_model="gemini-2.5-flash",
+        gemini_key_source="streamlit_secrets",
+    )
+    client = AIClient(timeout_seconds=30, config=cfg)
+    sub = CodeSubmissionAgent(_offline_ai()).run("def add(a,b):\n return a+b\n", "Python", "add.py")
+    imp = CodeImprovementAgent(client).run(sub, {"errors": []}, {"quality_issues": [], "security_issues": []})
+
+    assert captured["api_key_present"] is True
+    assert captured["model"] == "gemini-2.5-flash"
+    assert captured["timeout_ms"] == 30000
+    assert captured["config"]["response_mime_type"] == "application/json"
+
+    assert imp["ai_attempted"] is True
+    assert imp["ai_used"] is True
+    assert imp["operating_mode"] == "Gemini AI Active"
+    assert imp["improvement_source"] == "Gemini AI (gemini-2.5-flash)"
+    assert "Added docstring." in imp["changes_explained"]
+    assert "No security risks detected." in imp["security_notes"]
+    assert client.get_status()["operating_mode"] == "Gemini AI Active"
+    assert client.get_status()["verified"] is True
+
+
+def test_gemini_error_classification_fallback_and_secret_redaction(monkeypatch):
+    import sys
+    import types as pytypes
+    from utils.ai_client import AIConfig, redact_secrets
+
+    secret = "FAKE_SECRET_DO_NOT_LEAK_XYZ999"
+    cases = [
+        (RuntimeError(f"400 INVALID_ARGUMENT API_KEY_INVALID for key={secret}"), "invalid_api_key"),
+        (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "rate_limit"),
+        (RuntimeError("404 NOT_FOUND models/bad-model is not found"), "model_error"),
+        (RuntimeError("Connection reset by peer / network unreachable"), "network_error"),
+    ]
+
+    for exc, expected_type in cases:
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                raise exc
+
+        class FakeClient:
+            def __init__(self, *, api_key, http_options=None):
+                self.models = FakeModels()
+
+        fake_google = pytypes.ModuleType("google")
+        fake_genai = pytypes.ModuleType("google.genai")
+        fake_types = pytypes.ModuleType("google.genai.types")
+        fake_genai.Client = FakeClient
+        fake_types.HttpOptions = lambda **kw: kw
+        fake_types.GenerateContentConfig = lambda **kw: kw
+        fake_genai.types = fake_types
+        fake_google.genai = fake_genai
+
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+        cfg = AIConfig(
+            provider_preference="gemini",
+            gemini_api_key=secret,
+            gemini_model="gemini-2.5-flash",
+            gemini_key_source="env",
+        )
+        client = AIClient(config=cfg)
+        sub = CodeSubmissionAgent(_offline_ai()).run("x = 1\n", "Python", "t.py")
+        imp = CodeImprovementAgent(client).run(sub, {"errors": []}, {"quality_issues": [], "security_issues": []})
+        rep = ReportGenerationAgent(client).run(
+            sub, {"errors": []}, {"quality_issues": [], "security_issues": [], "quality_score": 90, "security_score": 100},
+            imp, {"test_cases": []}, ai_status=client.get_status(),
+        )
+
+        assert imp["ai_attempted"] is True
+        assert imp["ai_used"] is False
+        assert imp["ai_error_type"] == expected_type
+        assert imp["operating_mode"] == "Gemini API Error"
+        assert "Fallback after Gemini API Error" in imp["improvement_source"]
+        assert client.get_status()["operating_mode"] == "Gemini API Error"
+        assert secret not in imp["ai_warning"]
+        assert secret not in rep["txt_content"]
+        assert secret.encode("utf-8") not in rep["pdf_bytes"]
+        assert secret not in str(client.get_status())
+        assert "Gemini API Error" in rep["report_data"]["ai_mode"]
+
+    assert "AIza" not in redact_secrets("bad url ?key=AIzaSyFakeKey12345678901234567890")
+
+
+def test_gemini_malformed_json_and_empty_response(monkeypatch):
+    import sys
+    import types as pytypes
+    from utils.ai_client import AIConfig
+
+    for fake_resp in (
+        pytypes.SimpleNamespace(text="{not valid json"),
+        pytypes.SimpleNamespace(
+            text="",
+            candidates=[pytypes.SimpleNamespace(finish_reason="SAFETY", content=None)],
+            prompt_feedback=None,
+        ),
+    ):
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                return fake_resp
+
+        class FakeClient:
+            def __init__(self, *, api_key, http_options=None):
+                self.models = FakeModels()
+
+        fake_google = pytypes.ModuleType("google")
+        fake_genai = pytypes.ModuleType("google.genai")
+        fake_types = pytypes.ModuleType("google.genai.types")
+        fake_genai.Client = FakeClient
+        fake_types.HttpOptions = lambda **kw: kw
+        fake_types.GenerateContentConfig = lambda **kw: kw
+        fake_genai.types = fake_types
+        fake_google.genai = fake_genai
+
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+        cfg = AIConfig(
+            provider_preference="auto",
+            gemini_api_key="FAKE_KEY_JSON_TEST_123456",
+            gemini_model="gemini-2.5-flash",
+            gemini_key_source="env",
+        )
+        client = AIClient(config=cfg)
+        resp = client.generate_json("sys", "usr", required_keys=["improved_code"])
+        assert resp.ok is False
+        assert resp.error_type in ("invalid_json", "invalid_response")
+        assert client.get_status()["operating_mode"] == "Gemini API Error"

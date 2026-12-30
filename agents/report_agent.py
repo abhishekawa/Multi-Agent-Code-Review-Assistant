@@ -161,9 +161,24 @@ class ReportGenerationAgent:
             },
         ]
 
-        ai_mode_label = "Offline (Local Static Analysis)"
-        if ai_status and ai_status.get("available"):
-            ai_mode_label = f"{ai_status.get('provider')} ({ai_status.get('model')})"
+        ai_mode_label = "Offline Static Analysis"
+        any_ai_used = any(
+            bool(part.get("ai_used"))
+            for part in (submission, error_result, quality_result, improvement_result, test_result)
+        ) or ai_used
+        any_ai_error = any(
+            bool(part.get("ai_warning"))
+            for part in (submission, error_result, quality_result, improvement_result, test_result)
+        ) or bool(ai_warning)
+
+        if any_ai_used and ai_status:
+            provider_short = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
+            ai_mode_label = f"{provider_short} AI Active ({ai_status.get('model', '')})"
+        elif any_ai_error and ai_status and ai_status.get("configured"):
+            provider_short = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
+            ai_mode_label = f"{provider_short} API Error (Offline Fallback Used)"
+        elif ai_status and ai_status.get("configured"):
+            ai_mode_label = str(ai_status.get("operating_mode") or "Offline Static Analysis")
 
         report_data: Dict[str, Any] = {
             "report_id": report_id,

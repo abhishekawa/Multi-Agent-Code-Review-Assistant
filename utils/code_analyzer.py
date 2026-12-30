@@ -815,6 +815,21 @@ def _detect_ast_security_issues(code: str) -> List[Dict[str, Any]]:
     except SyntaxError:
         return issues
 
+    dynamic_sql_vars: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            is_dynamic_expr = isinstance(node.value, (ast.JoinedStr, ast.BinOp)) or (
+                isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "format"
+            )
+            if is_dynamic_expr:
+                val_dump = ast.dump(node.value).lower()
+                if any(kw in val_dump for kw in ("select ", "insert ", "update ", "delete ")):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            dynamic_sql_vars.add(target.id)
+
     for node in ast.walk(tree):
         # Hardcoded secret assignments
         if isinstance(node, ast.Assign):
@@ -887,10 +902,14 @@ def _detect_ast_security_issues(code: str) -> List[Dict[str, Any]]:
                 )
             elif call_name.endswith(".execute") and node.args:
                 first_arg = node.args[0]
-                is_dynamic_sql = isinstance(first_arg, (ast.JoinedStr, ast.BinOp)) or (
-                    isinstance(first_arg, ast.Call)
-                    and isinstance(first_arg.func, ast.Attribute)
-                    and first_arg.func.attr == "format"
+                is_dynamic_sql = (
+                    isinstance(first_arg, (ast.JoinedStr, ast.BinOp))
+                    or (isinstance(first_arg, ast.Name) and first_arg.id in dynamic_sql_vars)
+                    or (
+                        isinstance(first_arg, ast.Call)
+                        and isinstance(first_arg.func, ast.Attribute)
+                        and first_arg.func.attr == "format"
+                    )
                 )
                 if is_dynamic_sql:
                     issues.append(

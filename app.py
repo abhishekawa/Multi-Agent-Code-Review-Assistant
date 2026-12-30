@@ -208,10 +208,34 @@ def _init_state() -> None:
         "selected_language": "Auto-detect",
         "review_results": None,
         "agent_log": [],
+        "last_ai_status": None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = val
+
+
+def _effective_ai_status(live_status: Dict[str, Any], last_status: Dict[str, Any] | None) -> Dict[str, Any]:
+    """Use last verified/errored runtime status when credentials have not changed."""
+    if (
+        isinstance(last_status, dict)
+        and last_status.get("provider_id") == live_status.get("provider_id")
+        and last_status.get("model") == live_status.get("model")
+        and last_status.get("credential_source") == live_status.get("credential_source")
+        and (last_status.get("calls_attempted") or 0) > 0
+    ):
+        return last_status
+    return live_status
+
+
+def _ai_mode_indicator(ai_status: Dict[str, Any]) -> tuple[str, str]:
+    """Return (emoji, short_mode_label) reflecting real runtime verification."""
+    mode = str(ai_status.get("operating_mode") or "Offline Static Analysis")
+    if "Active" in mode:
+        return "🟢", mode
+    if "Error" in mode:
+        return "🔴", mode
+    return "🟡", mode
 
 
 def _clear_submission() -> None:
@@ -441,6 +465,20 @@ def _run_review_pipeline(
             "summary": f"Agent failed unexpectedly: {exc}",
             "ai_warning": str(exc),
         }
+    # Refresh after Agent 6 completes so counts include Agent 6's API call too.
+    ai_status = ai_client.get_status()
+    if isinstance(report_res.get("report_data"), dict):
+        any_ai_used = any(
+            isinstance(part, dict) and part.get("ai_used")
+            for part in (submission_res, error_res, quality_res, improvement_res, test_res, report_res)
+        )
+        if any_ai_used and ai_status.get("provider_id") == "gemini":
+            report_res["report_data"]["ai_mode"] = f"Gemini AI Active ({ai_status.get('model', '')})"
+        elif any_ai_used and ai_status.get("provider_id") == "groq":
+            report_res["report_data"]["ai_mode"] = f"Groq AI Active ({ai_status.get('model', '')})"
+        elif (ai_status.get("calls_failed") or 0) > 0 and ai_status.get("configured"):
+            label = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
+            report_res["report_data"]["ai_mode"] = f"{label} API Error (Offline Fallback Used)"
     agent_log[5].update(
         status=report_res["status"],
         duration_ms=report_res.get("duration_ms", 0.0),
@@ -452,6 +490,8 @@ def _run_review_pipeline(
     saved = False
     if report_res.get("status") == "Completed" and report_res.get("report_data"):
         saved = db.save_review(report_res["report_data"])
+
+    st.session_state["last_ai_status"] = ai_status
 
     return {
         "submission": submission_res,
@@ -479,10 +519,13 @@ def _render_ai_warnings(results: Dict[str, Any]) -> None:
         part = results.get(key)
         if isinstance(part, dict) and part.get("ai_warning"):
             warnings.append(f"**{part.get('agent', key.title())}**: {part['ai_warning']}")
+    config_warnings = (results.get("ai_status") or {}).get("config_warnings") or []
+    for cw in config_warnings:
+        warnings.append(f"**Configuration**: {cw}")
     if warnings:
-        with st.expander("AI API Fallback Notices", expanded=False):
+        with st.expander(f"AI API Error Diagnostics ({len(warnings)} notice(s))", expanded=True):
             for msg in warnings:
-                st.warning(msg)
+                st.error(msg)
 
 
 def _page_home(ai_status: Dict[str, Any], db: DBManager) -> None:
@@ -516,11 +559,11 @@ def _page_home(ai_status: Dict[str, Any], db: DBManager) -> None:
             unsafe_allow_html=True,
         )
     with c3:
-        ai_label = "Active" if ai_status["available"] else "Offline Mode"
+        dot, mode_label = _ai_mode_indicator(ai_status)
         st.markdown(
             f'<div class="metric-card"><div class="metric-label">AI Engine</div>'
-            f'<div class="metric-value">{ai_label}</div>'
-            f'<div class="metric-sub">{html.escape(ai_status["provider"])}</div></div>',
+            f'<div class="metric-value" style="font-size:1.15rem;">{dot} {html.escape(mode_label)}</div>'
+            f'<div class="metric-sub">{html.escape(ai_status.get("model", ""))}</div></div>',
             unsafe_allow_html=True,
         )
     with c4:
@@ -566,6 +609,12 @@ def _page_home(ai_status: Dict[str, Any], db: DBManager) -> None:
                 "All static tools (AST, Pylint, Flake8, Bandit, local refactoring, safe test templates, PDF/TXT export) work right now. "
                 "Add a free `GEMINI_API_KEY` or `GROQ_API_KEY` in `.env` (or Streamlit Secrets) to enable LLM-powered explanations and rewrites."
             )
+        elif "Error" in str(ai_status.get("operating_mode", "")):
+            st.error(
+                f"**{ai_status.get('operating_mode')}**: {ai_status.get('last_error') or ai_status.get('reason')}"
+            )
+        for cw in ai_status.get("config_warnings") or []:
+            st.warning(f"**AI Config Notice:** {cw}")
 
         if st.button("Go to Code Submission", type="primary", width="stretch"):
             st.session_state["active_page"] = "Code Submission"
@@ -742,6 +791,9 @@ def _page_errors(results: Dict[str, Any] | None) -> None:
         st.error(err_res.get("summary", "Error Detection Agent did not complete."))
         return
 
+    if err_res.get("ai_warning"):
+        st.error(f"**AI Error Detection Fallback:** {err_res['ai_warning']}")
+
     errors = err_res.get("errors", [])
     c1, c2, c3 = st.columns(3)
     c1.metric("Syntax Status", "Valid" if err_res.get("syntax_valid") else "Syntax Error")
@@ -797,6 +849,9 @@ def _page_quality(results: Dict[str, Any] | None) -> None:
     if q_res.get("status") != "Completed":
         st.error(q_res.get("summary", "Code Quality Agent did not complete."))
         return
+
+    if q_res.get("ai_warning"):
+        st.error(f"**AI Code Quality Fallback:** {q_res['ai_warning']}")
 
     issues = q_res.get("quality_issues", [])
     c1, c2, c3 = st.columns(3)
@@ -910,16 +965,32 @@ def _page_improvement(results: Dict[str, Any] | None) -> None:
         st.error(imp_res.get("summary", "Code Improvement Agent did not complete."))
         return
 
-    st.info(
-        f"**Generator:** {imp_res.get('improvement_source', 'Local Automated Rules')}  \n"
-        f"{imp_res.get('preserved_behavior_note', '')}"
-    )
+    generator_label = imp_res.get("improvement_source", "Local Automated Rules (Offline Mode)")
+    op_mode = imp_res.get("operating_mode", "Offline Static Analysis")
+    note_text = imp_res.get("preserved_behavior_note", "")
+
+    if imp_res.get("ai_used"):
+        st.success(f"**Operating Mode:** {op_mode}  \n**Generator:** {generator_label}  \n{note_text}")
+    elif imp_res.get("ai_attempted") and imp_res.get("ai_warning"):
+        st.error(
+            f"**Operating Mode:** {op_mode}  \n"
+            f"**Generator:** {generator_label}  \n"
+            f"**Reason:** {imp_res['ai_warning']}"
+        )
+    else:
+        st.info(f"**Operating Mode:** {op_mode}  \n**Generator:** {generator_label}  \n{note_text}")
 
     changes = imp_res.get("changes_explained", [])
     if changes:
         st.markdown("### Changes Explained")
         for ch in changes:
             st.markdown(f"- {ch}")
+
+    security_notes = imp_res.get("security_notes", [])
+    if security_notes:
+        st.markdown("### Security Notes")
+        for sn in security_notes:
+            st.markdown(f"- {sn}")
 
     left, right = st.columns(2, gap="medium")
     with left:
@@ -955,6 +1026,9 @@ def _page_tests(results: Dict[str, Any] | None) -> None:
     if test_res.get("status") != "Completed":
         st.error(test_res.get("summary", "Test Case Generation Agent did not complete."))
         return
+
+    if test_res.get("ai_warning"):
+        st.error(f"**AI Test Generation Fallback:** {test_res['ai_warning']}")
 
     st.warning(test_res.get("execution_note", "Untrusted user code is never executed on the server."))
 
@@ -1080,13 +1154,17 @@ def _page_report(results: Dict[str, Any] | None) -> None:
     with st.expander("Preview Plain-Text Report", expanded=False):
         st.text(rep_res.get("txt_content", ""))
 
+    if results:
+        _render_ai_warnings(results)
+
 
 def main() -> None:
     _inject_styles()
     _init_state()
 
     ai_client = AIClient()
-    ai_status = ai_client.get_status()
+    live_ai_status = ai_client.get_status()
+    ai_status = _effective_ai_status(live_ai_status, st.session_state.get("last_ai_status"))
     db = DBManager()
 
     with st.sidebar:
@@ -1103,12 +1181,13 @@ def main() -> None:
         )
         st.session_state["active_page"] = selected_page
 
-        dot = "🟢" if ai_status["available"] else "🟡"
+        dot, mode_label = _ai_mode_indicator(ai_status)
         st.markdown(
             f"""
             <div class="sidebar-status">
-                <strong>{dot} {html.escape(ai_status['provider'])}</strong><br/>
-                <span style="color:#64748B;">Model: {html.escape(ai_status['model'])}</span>
+                <strong>{dot} {html.escape(mode_label)}</strong><br/>
+                <span style="color:#64748B;">Model: {html.escape(ai_status['model'])}</span><br/>
+                <span style="color:#64748B;">Source: {html.escape(ai_status.get('credential_source', 'Not Configured'))}</span>
             </div>
             """,
             unsafe_allow_html=True,
