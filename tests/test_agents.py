@@ -394,15 +394,19 @@ def test_gemini_error_classification_fallback_and_secret_redaction(monkeypatch):
 
     secret = "FAKE_SECRET_DO_NOT_LEAK_XYZ999"
     cases = [
-        (RuntimeError(f"400 INVALID_ARGUMENT API_KEY_INVALID for key={secret}"), "invalid_api_key"),
-        (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "rate_limit"),
-        (RuntimeError("404 NOT_FOUND models/bad-model is not found"), "model_error"),
-        (RuntimeError("Connection reset by peer / network unreachable"), "network_error"),
+        (RuntimeError(f"401 UNAUTHENTICATED API_KEY_INVALID for key={secret}"), "invalid_api_key", "Gemini API Configuration Error", 1),
+        (RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded"), "rate_limit", "Gemini Temporarily Unavailable", 3),
+        (RuntimeError("404 NOT_FOUND models/bad-model is not found"), "model_error", "Gemini API Configuration Error", 1),
+        (RuntimeError("Connection reset by peer / network unreachable"), "network_error", "Gemini Temporarily Unavailable", 1),
     ]
 
-    for exc, expected_type in cases:
+    for exc, expected_type, expected_mode, expected_attempts in cases:
+        call_count = {"n": 0}
+        sleeps = []
+
         class FakeModels:
             def generate_content(self, *, model, contents, config):
+                call_count["n"] += 1
                 raise exc
 
         class FakeClient:
@@ -414,6 +418,7 @@ def test_gemini_error_classification_fallback_and_secret_redaction(monkeypatch):
         fake_types = pytypes.ModuleType("google.genai.types")
         fake_genai.Client = FakeClient
         fake_types.HttpOptions = lambda **kw: kw
+        fake_types.HttpRetryOptions = lambda **kw: kw
         fake_types.GenerateContentConfig = lambda **kw: kw
         fake_genai.types = fake_types
         fake_google.genai = fake_genai
@@ -425,10 +430,10 @@ def test_gemini_error_classification_fallback_and_secret_redaction(monkeypatch):
         cfg = AIConfig(
             provider_preference="gemini",
             gemini_api_key=secret,
-            gemini_model="gemini-2.5-flash",
+            gemini_model="gemini-3.5-flash-lite",
             gemini_key_source="env",
         )
-        client = AIClient(config=cfg)
+        client = AIClient(config=cfg, sleep_fn=sleeps.append)
         sub = CodeSubmissionAgent(_offline_ai()).run("x = 1\n", "Python", "t.py")
         imp = CodeImprovementAgent(client).run(sub, {"errors": []}, {"quality_issues": [], "security_issues": []})
         rep = ReportGenerationAgent(client).run(
@@ -436,17 +441,19 @@ def test_gemini_error_classification_fallback_and_secret_redaction(monkeypatch):
             imp, {"test_cases": []}, ai_status=client.get_status(),
         )
 
+        assert call_count["n"] == expected_attempts
         assert imp["ai_attempted"] is True
         assert imp["ai_used"] is False
         assert imp["ai_error_type"] == expected_type
-        assert imp["operating_mode"] == "Gemini API Error"
-        assert "Fallback after Gemini API Error" in imp["improvement_source"]
-        assert client.get_status()["operating_mode"] == "Gemini API Error"
+        assert imp["operating_mode"] == expected_mode
+        assert imp["improvement_source"] == "Local Automated Rules (Fallback)"
+        assert client.get_status()["operating_mode"] == expected_mode
         assert secret not in imp["ai_warning"]
         assert secret not in rep["txt_content"]
         assert secret.encode("utf-8") not in rep["pdf_bytes"]
         assert secret not in str(client.get_status())
-        assert "Gemini API Error" in rep["report_data"]["ai_mode"]
+        assert expected_mode in rep["report_data"]["ai_mode"]
+        assert "Gemini AI Active" not in rep["report_data"]["ai_mode"]
 
     assert "AIza" not in redact_secrets("bad url ?key=AIzaSyFakeKey12345678901234567890")
 
@@ -495,4 +502,224 @@ def test_gemini_malformed_json_and_empty_response(monkeypatch):
         resp = client.generate_json("sys", "usr", required_keys=["improved_code"])
         assert resp.ok is False
         assert resp.error_type in ("invalid_json", "invalid_response")
-        assert client.get_status()["operating_mode"] == "Gemini API Error"
+        assert client.get_status()["operating_mode"] == "Local Automated Rules (Fallback)"
+
+
+def _install_fake_gemini(monkeypatch, handler):
+    import sys
+    import types as pytypes
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return handler(model=model, contents=contents, config=config)
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            self.http_options = http_options
+            self.models = FakeModels()
+
+    fake_google = pytypes.ModuleType("google")
+    fake_genai = pytypes.ModuleType("google.genai")
+    fake_types = pytypes.ModuleType("google.genai.types")
+    fake_genai.Client = FakeClient
+    fake_types.HttpOptions = lambda **kw: kw
+    fake_types.HttpRetryOptions = lambda **kw: kw
+    fake_types.GenerateContentConfig = lambda **kw: kw
+    fake_genai.types = fake_types
+    fake_google.genai = fake_genai
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+
+
+def test_gemini_retry_succeeds_first_attempt(monkeypatch):
+    import types as pytypes
+    from utils.ai_client import AIConfig
+
+    calls = {"n": 0}
+    sleeps = []
+
+    def handler(**_kw):
+        calls["n"] += 1
+        return pytypes.SimpleNamespace(text='{"summary": "ok"}')
+
+    _install_fake_gemini(monkeypatch, handler)
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_RETRY_KEY_111111",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_key_source="env",
+    )
+    client = AIClient(config=cfg, sleep_fn=sleeps.append)
+    resp = client.generate_json("sys", "usr", required_keys=["summary"])
+    assert resp.ok is True
+    assert resp.attempts == 1
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert client.total_retries == 0
+    assert client.get_status()["operating_mode"] == "Gemini AI Active"
+
+
+def test_gemini_retry_503_once_then_succeeds(monkeypatch):
+    import types as pytypes
+    from utils.ai_client import AIConfig
+
+    calls = {"n": 0}
+    sleeps = []
+    retry_notices = []
+
+    def handler(**_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+        return pytypes.SimpleNamespace(text='{"summary": "recovered"}')
+
+    _install_fake_gemini(monkeypatch, handler)
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_RETRY_KEY_222222",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_key_source="streamlit_secrets",
+    )
+    client = AIClient(
+        config=cfg,
+        sleep_fn=sleeps.append,
+        on_retry=lambda *args: retry_notices.append(args),
+    )
+    resp = client.generate_json("sys", "usr", required_keys=["summary"])
+    assert resp.ok is True
+    assert resp.attempts == 2
+    assert calls["n"] == 2
+    assert sleeps == [2.0]
+    assert len(retry_notices) == 1
+    assert client.total_retries == 1
+    assert client.get_status()["operating_mode"] == "Gemini AI Active"
+
+
+def test_gemini_retry_fails_twice_succeeds_third_attempt(monkeypatch):
+    import types as pytypes
+    from utils.ai_client import AIConfig
+
+    calls = {"n": 0}
+    sleeps = []
+    errors = [
+        RuntimeError("503 UNAVAILABLE: high demand"),
+        RuntimeError("500 INTERNAL server error"),
+    ]
+
+    def handler(**_kw):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise errors[calls["n"] - 1]
+        return pytypes.SimpleNamespace(text='{"summary": "third time"}')
+
+    _install_fake_gemini(monkeypatch, handler)
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_RETRY_KEY_333333",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_key_source="env",
+    )
+    client = AIClient(config=cfg, sleep_fn=sleeps.append)
+    resp = client.generate_json("sys", "usr", required_keys=["summary"])
+    assert resp.ok is True
+    assert resp.attempts == 3
+    assert calls["n"] == 3
+    assert sleeps == [2.0, 4.0]
+    assert client.total_retries == 2
+    assert client.get_status()["operating_mode"] == "Gemini AI Active"
+
+
+def test_gemini_retry_exhausted_503_falls_back_and_opens_circuit(monkeypatch):
+    from utils.ai_client import AIConfig
+
+    calls = {"n": 0}
+    sleeps = []
+
+    def handler(**_kw):
+        calls["n"] += 1
+        raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+
+    _install_fake_gemini(monkeypatch, handler)
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_RETRY_KEY_444444",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_key_source="streamlit_secrets",
+    )
+    client = AIClient(config=cfg, sleep_fn=sleeps.append)
+    sub = CodeSubmissionAgent(_offline_ai()).run("def f(x):\n    return x\n", "Python", "f.py")
+    imp = CodeImprovementAgent(client).run(sub, {"errors": []}, {"quality_issues": [], "security_issues": []})
+
+    assert calls["n"] == 3
+    assert sleeps == [2.0, 4.0]
+    assert imp["ai_attempted"] is True
+    assert imp["ai_used"] is False
+    assert imp["operating_mode"] == "Gemini Temporarily Unavailable"
+    assert imp["improvement_source"] == "Local Automated Rules (Fallback)"
+    assert client.get_status()["operating_mode"] == "Gemini Temporarily Unavailable"
+
+    # Subsequent agent call in same session short-circuits without hammering 503 again
+    second = client.generate_json("sys", "usr")
+    assert second.ok is False
+    assert second.skipped is True
+    assert calls["n"] == 3
+
+
+def test_gemini_permanent_errors_do_not_retry(monkeypatch):
+    from utils.ai_client import AIConfig
+
+    for err_msg in (
+        "404 NOT_FOUND: model not found",
+        "400 INVALID_ARGUMENT: bad request",
+        "401 UNAUTHENTICATED: invalid credentials",
+        "403 PERMISSION_DENIED: access denied",
+    ):
+        calls = {"n": 0}
+        sleeps = []
+
+        def handler(**_kw):
+            calls["n"] += 1
+            raise RuntimeError(err_msg)
+
+        _install_fake_gemini(monkeypatch, handler)
+        cfg = AIConfig(
+            provider_preference="auto",
+            gemini_api_key="FAKE_PERM_KEY_555555",
+            gemini_model="gemini-3.5-flash-lite",
+            gemini_key_source="env",
+        )
+        client = AIClient(config=cfg, sleep_fn=sleeps.append)
+        resp = client.generate_json("sys", "usr")
+        assert resp.ok is False
+        assert calls["n"] == 1
+        assert sleeps == []
+        assert client.total_retries == 0
+        assert client.get_status()["operating_mode"] == "Gemini API Configuration Error"
+
+
+def test_gemini_429_triggers_retries(monkeypatch):
+    from utils.ai_client import AIConfig
+
+    calls = {"n": 0}
+    sleeps = []
+
+    def handler(**_kw):
+        calls["n"] += 1
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+    _install_fake_gemini(monkeypatch, handler)
+    cfg = AIConfig(
+        provider_preference="auto",
+        gemini_api_key="FAKE_429_KEY_666666",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_key_source="env",
+    )
+    client = AIClient(config=cfg, sleep_fn=sleeps.append)
+    resp = client.generate_json("sys", "usr")
+    assert resp.ok is False
+    assert resp.error_type == "rate_limit"
+    assert calls["n"] == 3
+    assert sleeps == [2.0, 4.0]
+    assert client.get_status()["operating_mode"] == "Gemini Temporarily Unavailable"

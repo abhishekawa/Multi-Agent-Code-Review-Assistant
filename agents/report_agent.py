@@ -175,8 +175,10 @@ class ReportGenerationAgent:
             provider_short = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
             ai_mode_label = f"{provider_short} AI Active ({ai_status.get('model', '')})"
         elif any_ai_error and ai_status and ai_status.get("configured"):
-            provider_short = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
-            ai_mode_label = f"{provider_short} API Error (Offline Fallback Used)"
+            op_mode = str(ai_status.get("operating_mode") or "Local Automated Rules (Fallback)")
+            if "Unverified" in op_mode:
+                op_mode = "Local Automated Rules (Fallback)"
+            ai_mode_label = op_mode
         elif ai_status and ai_status.get("configured"):
             ai_mode_label = str(ai_status.get("operating_mode") or "Offline Static Analysis")
 

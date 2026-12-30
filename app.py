@@ -233,7 +233,9 @@ def _ai_mode_indicator(ai_status: Dict[str, Any]) -> tuple[str, str]:
     mode = str(ai_status.get("operating_mode") or "Offline Static Analysis")
     if "Active" in mode:
         return "🟢", mode
-    if "Error" in mode:
+    if "Temporarily Unavailable" in mode:
+        return "🟠", mode
+    if "Configuration Error" in mode or "Error" in mode:
         return "🔴", mode
     return "🟡", mode
 
@@ -263,8 +265,17 @@ def _run_review_pipeline(
 ) -> Dict[str, Any]:
     """Execute all 6 agents sequentially with real status tracking."""
     progress_bar = st.progress(0.0, text="Initializing Multi-Agent pipeline...")
+    retry_notice = st.empty()
     status_container = st.container()
     status_slots = [status_container.empty() for _ in range(6)]
+
+    # Attach live retry feedback & gentle pacing for sequential agent API calls.
+    ai_client.min_call_interval_seconds = 0.5
+
+    def _show_retry(next_attempt: int, max_attempts: int, wait_s: float, _err_type: str, msg: str) -> None:
+        retry_notice.info(f"⏳ {msg}")
+
+    ai_client.on_retry = _show_retry
 
     agent_log: List[Dict[str, Any]] = [
         {"name": name, "role": role, "status": "Pending", "duration_ms": 0.0, "summary": "Waiting..."}
@@ -477,14 +488,16 @@ def _run_review_pipeline(
         elif any_ai_used and ai_status.get("provider_id") == "groq":
             report_res["report_data"]["ai_mode"] = f"Groq AI Active ({ai_status.get('model', '')})"
         elif (ai_status.get("calls_failed") or 0) > 0 and ai_status.get("configured"):
-            label = "Gemini" if ai_status.get("provider_id") == "gemini" else ai_status.get("provider", "AI")
-            report_res["report_data"]["ai_mode"] = f"{label} API Error (Offline Fallback Used)"
+            report_res["report_data"]["ai_mode"] = str(
+                ai_status.get("operating_mode") or "Local Automated Rules (Fallback)"
+            )
     agent_log[5].update(
         status=report_res["status"],
         duration_ms=report_res.get("duration_ms", 0.0),
         summary=report_res.get("summary", ""),
     )
     paint_slot(5)
+    retry_notice.empty()
     progress_bar.progress(1.0, text="All 6 agents finished execution.")
 
     saved = False
@@ -514,18 +527,30 @@ def _render_no_results_notice(section_name: str) -> None:
 
 
 def _render_ai_warnings(results: Dict[str, Any]) -> None:
-    warnings = []
+    grouped: Dict[str, List[str]] = {}
     for key in ("submission", "errors", "quality", "improvement", "tests", "report"):
         part = results.get(key)
         if isinstance(part, dict) and part.get("ai_warning"):
-            warnings.append(f"**{part.get('agent', key.title())}**: {part['ai_warning']}")
+            msg = str(part["ai_warning"]).strip()
+            agent_name = str(part.get("agent", key.title()))
+            grouped.setdefault(msg, [])
+            if agent_name not in grouped[msg]:
+                grouped[msg].append(agent_name)
+
     config_warnings = (results.get("ai_status") or {}).get("config_warnings") or []
     for cw in config_warnings:
-        warnings.append(f"**Configuration**: {cw}")
-    if warnings:
-        with st.expander(f"AI API Error Diagnostics ({len(warnings)} notice(s))", expanded=True):
-            for msg in warnings:
-                st.error(msg)
+        msg = str(cw).strip()
+        grouped.setdefault(msg, ["Configuration"])
+
+    if grouped:
+        op_mode = str((results.get("ai_status") or {}).get("operating_mode") or "Fallback Notice")
+        with st.expander(f"AI Status & Fallback Notices — {op_mode}", expanded=True):
+            for msg, agents in grouped.items():
+                affected = ", ".join(agents)
+                if "temporarily unavailable" in msg.lower() or "rate limit" in msg.lower():
+                    st.warning(f"{msg}\n\n*Affected stages: {affected}*")
+                else:
+                    st.error(f"{msg}\n\n*Affected stages: {affected}*")
 
 
 def _page_home(ai_status: Dict[str, Any], db: DBManager) -> None:
@@ -608,6 +633,10 @@ def _page_home(ai_status: Dict[str, Any], db: DBManager) -> None:
                 "**Running in Offline Static Analysis Mode.** "
                 "All static tools (AST, Pylint, Flake8, Bandit, local refactoring, safe test templates, PDF/TXT export) work right now. "
                 "Add a free `GEMINI_API_KEY` or `GROQ_API_KEY` in `.env` (or Streamlit Secrets) to enable LLM-powered explanations and rewrites."
+            )
+        elif "Temporarily Unavailable" in str(ai_status.get("operating_mode", "")):
+            st.warning(
+                f"**{ai_status.get('operating_mode')}**: {ai_status.get('last_error') or ai_status.get('reason')}"
             )
         elif "Error" in str(ai_status.get("operating_mode", "")):
             st.error(
@@ -792,7 +821,8 @@ def _page_errors(results: Dict[str, Any] | None) -> None:
         return
 
     if err_res.get("ai_warning"):
-        st.error(f"**AI Error Detection Fallback:** {err_res['ai_warning']}")
+        warn_fn = st.warning if "temporarily unavailable" in err_res["ai_warning"].lower() else st.error
+        warn_fn(f"**AI Error Detection Fallback:** {err_res['ai_warning']}")
 
     errors = err_res.get("errors", [])
     c1, c2, c3 = st.columns(3)
@@ -851,7 +881,8 @@ def _page_quality(results: Dict[str, Any] | None) -> None:
         return
 
     if q_res.get("ai_warning"):
-        st.error(f"**AI Code Quality Fallback:** {q_res['ai_warning']}")
+        warn_fn = st.warning if "temporarily unavailable" in q_res["ai_warning"].lower() else st.error
+        warn_fn(f"**AI Code Quality Fallback:** {q_res['ai_warning']}")
 
     issues = q_res.get("quality_issues", [])
     c1, c2, c3 = st.columns(3)
@@ -971,6 +1002,12 @@ def _page_improvement(results: Dict[str, Any] | None) -> None:
 
     if imp_res.get("ai_used"):
         st.success(f"**Operating Mode:** {op_mode}  \n**Generator:** {generator_label}  \n{note_text}")
+    elif imp_res.get("ai_attempted") and "Temporarily Unavailable" in op_mode:
+        st.warning(
+            f"**Operating Mode:** {op_mode}  \n"
+            f"**Generator:** {generator_label}  \n"
+            f"**Reason:** {imp_res.get('ai_warning') or note_text}"
+        )
     elif imp_res.get("ai_attempted") and imp_res.get("ai_warning"):
         st.error(
             f"**Operating Mode:** {op_mode}  \n"
@@ -1028,7 +1065,8 @@ def _page_tests(results: Dict[str, Any] | None) -> None:
         return
 
     if test_res.get("ai_warning"):
-        st.error(f"**AI Test Generation Fallback:** {test_res['ai_warning']}")
+        warn_fn = st.warning if "temporarily unavailable" in test_res["ai_warning"].lower() else st.error
+        warn_fn(f"**AI Test Generation Fallback:** {test_res['ai_warning']}")
 
     st.warning(test_res.get("execution_note", "Untrusted user code is never executed on the server."))
 

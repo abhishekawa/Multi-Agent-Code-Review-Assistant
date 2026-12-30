@@ -42,19 +42,16 @@ def _build_unified_diff(original: str, improved: str, filename: str) -> str:
     return "".join(diff_lines)
 
 
-def _operating_mode_label(provider: str, ai_used: bool, ai_attempted: bool) -> str:
+def _operating_mode_label(provider: str, ai_used: bool, ai_attempted: bool, ai_error_type: str = "") -> str:
+    short_label = "Gemini" if provider == "gemini" else ("Groq" if provider == "groq" else "AI")
     if ai_used:
-        if provider == "gemini":
-            return "Gemini AI Active"
-        if provider == "groq":
-            return "Groq AI Active"
-        return "AI Active"
+        return f"{short_label} AI Active"
     if ai_attempted:
-        if provider == "gemini":
-            return "Gemini API Error"
-        if provider == "groq":
-            return "Groq API Error"
-        return "AI API Error"
+        if ai_error_type in ("service_unavailable", "rate_limit", "server_error", "timeout", "network_error"):
+            return f"{short_label} Temporarily Unavailable"
+        if ai_error_type in ("invalid_api_key", "invalid_argument", "model_error", "missing_dependency"):
+            return f"{short_label} API Configuration Error"
+        return "Local Automated Rules (Fallback)"
     return "Offline Static Analysis"
 
 
@@ -178,13 +175,24 @@ class CodeImprovementAgent:
 
             if ai_attempted:
                 provider_label = "Gemini" if ai_provider == "gemini" else ai_provider.title()
-                improvement_source = f"Local Automated Rules (Fallback after {provider_label} API Error)"
-                preserved_note = (
-                    f"{provider_label} AI was attempted but failed ({ai_error_type or 'api_error'}). "
-                    "Only conservative local style/safety cleanups were applied as fallback."
-                )
+                improvement_source = "Local Automated Rules (Fallback)"
+                if ai_error_type in ("service_unavailable", "rate_limit", "server_error", "timeout", "network_error"):
+                    preserved_note = (
+                        f"{provider_label} is temporarily unavailable right now. "
+                        "Local Automated Rules were applied as a safe fallback; your code analysis completed normally."
+                    )
+                elif ai_error_type in ("invalid_api_key", "invalid_argument", "model_error", "missing_dependency"):
+                    preserved_note = (
+                        f"{provider_label} could not be reached due to an API configuration error. "
+                        "Local Automated Rules were applied as a safe fallback."
+                    )
+                else:
+                    preserved_note = (
+                        f"{provider_label} did not return a usable improvement. "
+                        "Local Automated Rules were applied as a safe fallback."
+                    )
             else:
-                improvement_source = "Local Automated Rules (Offline Mode)"
+                improvement_source = "Local Automated Rules (Fallback)"
                 if errors or security_issues:
                     changes.append(
                         "Configure GEMINI_API_KEY or GROQ_API_KEY in .env or Streamlit Secrets to enable "
@@ -200,7 +208,7 @@ class CodeImprovementAgent:
                     for s in security_issues[:8]
                 ]
 
-        operating_mode = _operating_mode_label(ai_provider, ai_used, ai_attempted)
+        operating_mode = _operating_mode_label(ai_provider, ai_used, ai_attempted, ai_error_type)
         diff_text = _build_unified_diff(original_code, improved_code, filename)
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
 

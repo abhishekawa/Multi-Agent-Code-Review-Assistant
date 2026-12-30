@@ -7,9 +7,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 
@@ -30,6 +31,11 @@ PLACEHOLDER_KEYS = {
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 VALID_PROVIDERS = {"auto", "gemini", "groq"}
+
+MAX_RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS: Tuple[float, ...] = (2.0, 4.0)
+RETRYABLE_ERROR_TYPES = {"service_unavailable", "rate_limit", "server_error", "timeout"}
+PERMANENT_ERROR_TYPES = {"invalid_api_key", "invalid_argument", "model_error", "missing_dependency"}
 
 
 def _clean_value(value: Any) -> str:
@@ -248,9 +254,16 @@ def _extract_json_text(raw_text: str) -> str:
     return text
 
 
+def is_retryable_error_type(error_type: str) -> bool:
+    """Return True only for temporary API errors that should be retried."""
+    return error_type in RETRYABLE_ERROR_TYPES
+
+
 def _classify_error(exc: Exception) -> str:
-    """Classify common API failures for safe, actionable user-facing diagnostics."""
+    """Classify common API failures into retryable temporary vs permanent categories."""
     msg = str(exc).lower()
+
+    # Permanent authentication / permission / key errors (never retry)
     if any(
         k in msg
         for k in (
@@ -267,13 +280,8 @@ def _classify_error(exc: Exception) -> str:
         )
     ):
         return "invalid_api_key"
-    if any(
-        k in msg
-        for k in ("429", "rate limit", "rate_limit", "quota", "resource_exhausted", "too many requests")
-    ):
-        return "rate_limit"
-    if any(k in msg for k in ("timeout", "timed out", "deadline exceeded", "deadline_exceeded")):
-        return "timeout"
+
+    # Permanent model-not-found errors (never retry)
     if any(
         k in msg
         for k in (
@@ -288,6 +296,26 @@ def _classify_error(exc: Exception) -> str:
         )
     ):
         return "model_error"
+
+    # Permanent request validation errors (never retry)
+    if any(k in msg for k in ("400", "invalid_argument", "bad request")):
+        return "invalid_argument"
+
+    # Temporary retryable errors: 503, 429, 500, 502, 504
+    if any(k in msg for k in ("503", "unavailable", "high demand", "overloaded")):
+        return "service_unavailable"
+    if any(
+        k in msg
+        for k in ("429", "rate limit", "rate_limit", "quota", "resource_exhausted", "too many requests")
+    ):
+        return "rate_limit"
+    if any(k in msg for k in ("504", "deadline_exceeded", "deadline exceeded", "timeout", "timed out")):
+        return "timeout"
+    if any(k in msg for k in ("500", "internal server error", "502", "bad_gateway", "bad gateway")) or (
+        re.search(r"\binternal\b", msg) and "invalid" not in msg
+    ):
+        return "server_error"
+
     if any(k in msg for k in ("connection", "network", "dns", "nodename", "unreachable", "ssl", "getaddrinfo")):
         return "network_error"
     if "model" in msg and ("invalid" in msg or "unsupported" in msg):
@@ -341,13 +369,24 @@ class AIResponse:
     model: str = ""
     error: str = ""
     error_type: str = ""
+    attempts: int = 1
+    skipped: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
 class AIClient:
-    """Unified AI client for Google Gemini and Groq with JSON validation and error handling."""
+    """Unified AI client for Google Gemini and Groq with retries, pacing, and redaction."""
 
-    def __init__(self, timeout_seconds: int = 45, config: Optional[AIConfig] = None) -> None:
+    def __init__(
+        self,
+        timeout_seconds: int = 30,
+        config: Optional[AIConfig] = None,
+        max_attempts: int = MAX_RETRY_ATTEMPTS,
+        retry_backoff_seconds: Tuple[float, ...] = RETRY_BACKOFF_SECONDS,
+        min_call_interval_seconds: float = 0.0,
+        on_retry: Optional[Callable[[int, int, float, str, str], None]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self.config = config if config is not None else load_ai_config()
         self.provider_preference = self.config.provider_preference
@@ -356,14 +395,27 @@ class AIClient:
         self.groq_api_key = self.config.groq_api_key
         self.groq_model = self.config.groq_model
 
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_backoff_seconds = tuple(retry_backoff_seconds) or RETRY_BACKOFF_SECONDS
+        self.min_call_interval_seconds = max(0.0, float(min_call_interval_seconds))
+        self.on_retry = on_retry
+        self.sleep_fn = sleep_fn
+
         # Runtime telemetry so UI only claims "Active" after a real successful API call.
         self.calls_attempted: int = 0
         self.calls_succeeded: int = 0
         self.calls_failed: int = 0
+        self.total_retries: int = 0
+        self.last_attempts: int = 0
         self.last_error: str = ""
         self.last_error_type: str = ""
         self.last_used_provider: str = ""
         self.last_used_model: str = ""
+
+        # Per-session circuit breaker to avoid hammering failing APIs across 6 agents.
+        self._circuit_open_error_type: str = ""
+        self._circuit_open_message: str = ""
+        self._last_call_ts: float = 0.0
 
     def _secret_values(self) -> List[str]:
         return [s for s in (self.gemini_api_key, self.groq_api_key) if s]
@@ -394,16 +446,40 @@ class AIClient:
     def _record_result(self, resp: AIResponse) -> AIResponse:
         if resp.error_type == "not_configured":
             return resp
+        if resp.skipped:
+            return resp
         self.calls_attempted += 1
+        self.last_attempts = resp.attempts
         if resp.ok:
             self.calls_succeeded += 1
             self.last_used_provider = resp.provider
             self.last_used_model = resp.model
         else:
             self.calls_failed += 1
-            self.last_error = redact_secrets(resp.error, self._secret_values())
+            safe_err = redact_secrets(resp.error, self._secret_values())
+            resp.error = safe_err
+            self.last_error = safe_err
             self.last_error_type = resp.error_type
+            # Open session circuit breaker on permanent config errors or after exhausting temporary retries
+            # so subsequent agents fall back cleanly instead of repeating failed requests.
+            if (
+                resp.error_type in PERMANENT_ERROR_TYPES
+                or resp.error_type in RETRYABLE_ERROR_TYPES
+                or resp.error_type == "network_error"
+            ):
+                self._circuit_open_error_type = resp.error_type
+                self._circuit_open_message = safe_err
         return resp
+
+    def _pace_call(self) -> None:
+        if self.min_call_interval_seconds <= 0 or self._last_call_ts <= 0:
+            self._last_call_ts = time.monotonic()
+            return
+        elapsed = time.monotonic() - self._last_call_ts
+        remaining = self.min_call_interval_seconds - elapsed
+        if remaining > 0:
+            self.sleep_fn(remaining)
+        self._last_call_ts = time.monotonic()
 
     def get_status(self) -> Dict[str, Any]:
         """Return safe runtime and configuration metadata without ever exposing secret keys."""
@@ -428,6 +504,7 @@ class AIClient:
                 "calls_attempted": self.calls_attempted,
                 "calls_succeeded": self.calls_succeeded,
                 "calls_failed": self.calls_failed,
+                "total_retries": self.total_retries,
                 "last_error": "",
                 "last_error_type": "not_configured",
                 "config_warnings": list(self.config.config_warnings),
@@ -443,9 +520,14 @@ class AIClient:
             verified = True
             reason = f"Verified: {self.calls_succeeded} API call(s) succeeded using {model_name}."
         elif self.calls_failed > 0:
-            operating_mode = f"{short_label} API Error"
             verified = False
-            reason = self.last_error or f"{provider_label} API call failed. Local static analysis was used as fallback."
+            if self.last_error_type in RETRYABLE_ERROR_TYPES or self.last_error_type == "network_error":
+                operating_mode = f"{short_label} Temporarily Unavailable"
+            elif self.last_error_type in PERMANENT_ERROR_TYPES:
+                operating_mode = f"{short_label} API Configuration Error"
+            else:
+                operating_mode = "Local Automated Rules (Fallback)"
+            reason = self.last_error or f"{provider_label} API call failed. Local Automated Rules used as fallback."
         else:
             operating_mode = f"{short_label} Configured (Unverified)"
             verified = False
@@ -463,6 +545,7 @@ class AIClient:
             "calls_attempted": self.calls_attempted,
             "calls_succeeded": self.calls_succeeded,
             "calls_failed": self.calls_failed,
+            "total_retries": self.total_retries,
             "last_error": self.last_error,
             "last_error_type": self.last_error_type,
             "config_warnings": list(self.config.config_warnings),
@@ -489,11 +572,37 @@ class AIClient:
                 error_type="not_configured",
             )
 
+        if self._circuit_open_error_type:
+            model_name = self.gemini_model if provider == "gemini" else self.groq_model
+            return AIResponse(
+                ok=False,
+                provider=provider,
+                model=model_name,
+                error=self._circuit_open_message,
+                error_type=self._circuit_open_error_type,
+                attempts=0,
+                skipped=True,
+            )
+
+        self._pace_call()
         if provider == "gemini":
             resp = self._call_gemini_json(system_prompt, user_prompt, required_keys, temperature)
         else:
             resp = self._call_groq_json(system_prompt, user_prompt, required_keys, temperature)
         return self._record_result(resp)
+
+    def _build_gemini_http_options(self, types_module: Any) -> Any:
+        timeout_ms = self.timeout_seconds * 1000
+        http_retry_cls = getattr(types_module, "HttpRetryOptions", None)
+        if http_retry_cls is not None:
+            try:
+                return types_module.HttpOptions(
+                    timeout=timeout_ms,
+                    retry_options=http_retry_cls(attempts=1),
+                )
+            except TypeError:
+                pass
+        return types_module.HttpOptions(timeout=timeout_ms)
 
     def _call_gemini_json(
         self,
@@ -515,35 +624,13 @@ class AIClient:
             )
 
         try:
-            http_options = types.HttpOptions(timeout=self.timeout_seconds * 1000)
+            http_options = self._build_gemini_http_options(types)
             client = genai.Client(api_key=self.gemini_api_key, http_options=http_options)
             config = types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 temperature=temperature,
                 response_mime_type="application/json",
                 max_output_tokens=8192,
-            )
-            response = client.models.generate_content(
-                model=self.gemini_model,
-                contents=user_prompt,
-                config=config,
-            )
-            raw_text, empty_hint = _extract_gemini_text(response)
-            if not raw_text:
-                detail = f" ({empty_hint})" if empty_hint else ""
-                return AIResponse(
-                    ok=False,
-                    provider="gemini",
-                    model=self.gemini_model,
-                    error=f"Google Gemini returned an empty response{detail}. Falling back to local analysis.",
-                    error_type="invalid_response",
-                )
-            return self._parse_and_validate(
-                raw_text,
-                "gemini",
-                self.gemini_model,
-                required_keys,
-                secrets=self._secret_values(),
             )
         except Exception as exc:
             error_type = _classify_error(exc)
@@ -560,7 +647,85 @@ class AIClient:
                 model=self.gemini_model,
                 error=friendly,
                 error_type=error_type,
+                attempts=1,
             )
+
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                response = client.models.generate_content(
+                    model=self.gemini_model,
+                    contents=user_prompt,
+                    config=config,
+                )
+                raw_text, empty_hint = _extract_gemini_text(response)
+                if not raw_text:
+                    detail = f" ({empty_hint})" if empty_hint else ""
+                    return AIResponse(
+                        ok=False,
+                        provider="gemini",
+                        model=self.gemini_model,
+                        error=f"Google Gemini returned an empty response{detail}. Falling back to local rules.",
+                        error_type="invalid_response",
+                        attempts=attempt,
+                    )
+                parsed_resp = self._parse_and_validate(
+                    raw_text,
+                    "gemini",
+                    self.gemini_model,
+                    required_keys,
+                    secrets=self._secret_values(),
+                )
+                parsed_resp.attempts = attempt
+                return parsed_resp
+            except Exception as exc:
+                error_type = _classify_error(exc)
+                if is_retryable_error_type(error_type) and attempt < self.max_attempts:
+                    wait_seconds = self.retry_backoff_seconds[
+                        min(attempt - 1, len(self.retry_backoff_seconds) - 1)
+                    ]
+                    self.total_retries += 1
+                    retry_label = self._retry_reason_label(error_type)
+                    if self.on_retry is not None:
+                        try:
+                            self.on_retry(
+                                attempt + 1,
+                                self.max_attempts,
+                                wait_seconds,
+                                error_type,
+                                f"Gemini {retry_label}. Retrying automatically in {int(wait_seconds)}s "
+                                f"(attempt {attempt + 1} of {self.max_attempts})...",
+                            )
+                        except Exception:
+                            pass
+                    self.sleep_fn(wait_seconds)
+                    continue
+
+                friendly = self._friendly_error(
+                    "Google Gemini",
+                    error_type,
+                    str(exc),
+                    model=self.gemini_model,
+                    secrets=self._secret_values(),
+                    attempts=attempt,
+                )
+                return AIResponse(
+                    ok=False,
+                    provider="gemini",
+                    model=self.gemini_model,
+                    error=friendly,
+                    error_type=error_type,
+                    attempts=attempt,
+                )
+
+        # Defensive fallback (loop always returns)
+        return AIResponse(
+            ok=False,
+            provider="gemini",
+            model=self.gemini_model,
+            error="Google Gemini is temporarily unavailable. Local Automated Rules used as fallback.",
+            error_type="service_unavailable",
+            attempts=self.max_attempts,
+        )
 
     def _call_groq_json(
         self,
@@ -617,34 +782,63 @@ class AIClient:
             )
 
     @staticmethod
+    def _retry_reason_label(error_type: str) -> str:
+        return {
+            "service_unavailable": "is temporarily experiencing high demand (503)",
+            "rate_limit": "rate limit reached (429)",
+            "server_error": "returned a temporary server error (500/502)",
+            "timeout": "request timed out (504)",
+        }.get(error_type, "returned a temporary error")
+
+    @staticmethod
     def _friendly_error(
         provider_label: str,
         error_type: str,
         raw_msg: str,
         model: str = "",
         secrets: Optional[List[str]] = None,
+        attempts: int = 1,
     ) -> str:
         safe_raw = redact_secrets(raw_msg, secrets)
-        short_msg = safe_raw.strip().splitlines()[0][:240] if safe_raw else ""
+        short_msg = safe_raw.strip().splitlines()[0][:180] if safe_raw else ""
+        retry_note = f" after {attempts} attempts" if attempts > 1 else ""
+        if error_type == "service_unavailable":
+            return (
+                f"{provider_label} is temporarily unavailable due to high demand (503){retry_note}. "
+                "Local Automated Rules were used as fallback — please try again shortly."
+            )
+        if error_type == "server_error":
+            return (
+                f"{provider_label} returned a temporary server error (500/502){retry_note}. "
+                "Local Automated Rules were used as fallback."
+            )
         if error_type == "invalid_api_key":
             return (
-                f"{provider_label} rejected the configured API key (invalid, revoked, or unauthorized). "
+                f"{provider_label} rejected the configured API key (401/403). "
                 "Verify GEMINI_API_KEY/GROQ_API_KEY in Streamlit Cloud Secrets or your local .env file."
+            )
+        if error_type == "invalid_argument":
+            return (
+                f"{provider_label} rejected the request parameters (400 INVALID_ARGUMENT). "
+                "Check your configured model name and API key settings."
             )
         if error_type == "rate_limit":
             return (
-                f"{provider_label} API quota or rate limit exceeded. "
-                "Wait briefly or check your free-tier quota; local static analysis completed as fallback."
+                f"{provider_label} API quota or rate limit exceeded (429){retry_note}. "
+                "Wait briefly or check your free-tier quota; Local Automated Rules were used as fallback."
             )
         if error_type == "timeout":
-            return f"{provider_label} API request timed out. Local static analysis was used as fallback."
+            return (
+                f"{provider_label} API request timed out (504){retry_note}. "
+                "Local Automated Rules were used as fallback."
+            )
         if error_type == "network_error":
-            return f"Could not reach {provider_label} API over the network ({short_msg}). Local analysis was used."
+            return f"Could not reach {provider_label} API over the network. Local Automated Rules were used as fallback."
         if error_type == "model_error":
             model_hint = f" '{model}'" if model else ""
             return (
-                f"Configured {provider_label} model{model_hint} is unavailable or unsupported "
-                f"({short_msg}). Check GEMINI_MODEL/GROQ_MODEL."
+                f"Configured {provider_label} model{model_hint} was not found or is unsupported (404). "
+                "Check GEMINI_MODEL/GROQ_MODEL."
             )
         return f"{provider_label} API error: {short_msg}"
 
